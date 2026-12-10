@@ -1,0 +1,49 @@
+name: Windows
+
+on:
+  push:
+    paths: ["windows/**", "third_party/**", ".github/workflows/windows.yml"]
+  pull_request:
+    paths: ["windows/**", "third_party/**", ".github/workflows/windows.yml"]
+  workflow_dispatch:
+
+jobs:
+  msvc:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: |
+          cmake -S windows -B build/windows -A x64
+          cmake --build build/windows --config Release --parallel
+      - name: Engine simulation test
+        run: ctest --test-dir build/windows -C Release --output-on-failure
+      - name: Driver test (loads the ASIO driver like a DAW and checks its clock at several speeds)
+        # CI machines have no audio device, so the passthrough reports that; the clock still runs.
+        run: build/windows/Release/vsasiohost.exe --dll build/windows/Release/VarispeedASIO.dll --silent --seconds 8 --speeds 1,0.5,2,0.75,1
+      - name: Installer
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\iscc.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress; $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\iscc.exe" }
+          & $iscc /DBuildDir="$PWD\build\windows\Release" windows\installer\Varispeed.iss
+          if ($LASTEXITCODE) { exit 1 }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Varispeed-Windows
+          path: |
+            build/installer/VarispeedSetup.exe
+            build/windows/Release/VarispeedASIO.dll
+            build/windows/Release/Varispeed.exe
+            build/windows/Release/vsasiohost.exe
+
+  mingw:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install MinGW-w64
+        run: sudo apt-get update && sudo apt-get install -y g++-mingw-w64-x86-64 cmake
+      - name: Cross-build
+        run: windows/build_mingw.sh
+      - name: Engine simulation test (native)
+        run: windows/tests/build_linux.sh
