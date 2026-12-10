@@ -7,6 +7,8 @@ on:
     paths: ["windows/**", "third_party/**", ".github/workflows/windows.yml"]
   pull_request:
     paths: ["windows/**", "third_party/**", ".github/workflows/windows.yml"]
+  release:
+    types: [published]            # or create a release named windows-vX.Y.Z on GitHub: the installer is attached
   workflow_dispatch:
 
 jobs:
@@ -49,6 +51,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $tag = "${{ github.ref_name }}"
+          gh release view $tag --repo "${{ github.repository }}" *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag build/installer/VarispeedSetup.exe --clobber --repo "${{ github.repository }}"
+            exit $LASTEXITCODE
+          }
           gh release create $tag build/installer/VarispeedSetup.exe --repo "${{ github.repository }}" `
             --title "Varispeed for Windows $($tag.Substring(9))" `
             --notes "Run **VarispeedSetup.exe** to install or update (close your DAW first). Then pick the **Varispeed** ASIO driver in your DAW. See [windows/README.md](https://github.com/${{ github.repository }}/blob/main/windows/README.md)."
