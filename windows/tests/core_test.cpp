@@ -8,6 +8,7 @@
 #include "../core/VSCore.h"
 #include "../core/VSRecorder.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -28,6 +29,7 @@ struct Result {
     BridgeStats stats;
     std::vector<float> out;          // left channel, at the output's nominal rate
     double outRate;
+    double latency = -1;             // step scenarios: DAW buffer request to the speaker, seconds
 };
 
 struct Scenario {
@@ -37,6 +39,11 @@ struct Scenario {
     double clockJitter = 0.0008;      // clock thread wakes up to this late
     double outJitter = 0.0005;
     double seconds = 10;
+    double outAhead = 2;              // output periods queued ahead of the one being written
+    double outDeviceLatency = 0;      // from leaving the output buffer to the speaker, seconds
+    double stepAt = -1;               // >= 0: the DAW plays silence, then a DC step from here
+    double stallEvery = 0, stallSeconds = 0;   // the clock thread now and then wakes this late
+    Quality quality = Quality::Medium;
     Recorder *recorder = nullptr;
     // speed changes: (time, target)
     std::vector<std::pair<double, double>> changes;
@@ -44,7 +51,7 @@ struct Scenario {
 
 Result Run(const Scenario &sc) {
     Ramp ramp;
-    Bridge bridge(Quality::Best);
+    Bridge bridge(sc.quality);
     bridge.configure(sc.dawRate, sc.dawBuffer);
     if (sc.recorder) bridge.setRecorder(sc.recorder);
     TickClock clock;
@@ -52,8 +59,14 @@ Result Run(const Scenario &sc) {
     std::uniform_real_distribution<double> u(0.0, 1.0);
 
     std::vector<float> dawL(sc.dawBuffer), dawR(sc.dawBuffer);
-    double phase = 0;
-    auto renderDaw = [&] {
+    double phase = 0, stepTime = -1;   // stepTime: when the DAW was asked for the step's buffer
+    const double t0 = 1000.0;                       // arbitrary epoch
+    auto renderDaw = [&](double requested) {
+        if (sc.stepAt >= 0) {
+            if (stepTime < 0 && requested >= t0 + sc.stepAt) stepTime = requested;
+            for (uint32_t i = 0; i < sc.dawBuffer; i++) dawL[i] = dawR[i] = stepTime < 0 ? 0.0f : 0.5f;
+            return;
+        }
         for (uint32_t i = 0; i < sc.dawBuffer; i++) {
             dawL[i] = dawR[i] = 0.5f * float(std::sin(phase));
             phase += 2 * 3.14159265358979 * 440.0 / sc.dawRate;
@@ -63,7 +76,6 @@ Result Run(const Scenario &sc) {
     Result res;
     res.outRate = sc.outRate;
     std::vector<float> buf(size_t(sc.outPeriod) * 2);
-    const double t0 = 1000.0;                       // arbitrary epoch
     clock.start(t0);
     bool havePending = false;
     double nextOut = t0 + 0.003;
@@ -83,13 +95,23 @@ Result Run(const Scenario &sc) {
             double stamp = clock.tick(now, sc.dawBuffer, sc.dawRate, ramp, &reanchored);
             if (reanchored) bridge.requestReset();
             if (havePending) bridge.push(dawL.data(), dawR.data(), sc.dawBuffer, stamp);
-            renderDaw();
+            renderDaw(stamp);
             havePending = true;
             tickWake = clock.due() + sc.clockJitter * u(rng);
+            if (sc.stallEvery > 0 && std::floor((tickWake - t0) / sc.stallEvery) > std::floor((now - t0) / sc.stallEvery))
+                tickWake += sc.stallSeconds;
         } else {
-            double padding = 2 * outPeriodSeconds;
-            bridge.render(buf.data(), sc.outPeriod, now, now + padding, sc.outRate, ramp);
-            for (uint32_t i = 0; i < sc.outPeriod; i++) res.out.push_back(buf[i * 2]);
+            // The device plays on its own clock: this buffer starts after the ones queued ahead.
+            double tStart = nextOut + sc.outAhead * outPeriodSeconds;
+            bridge.render(buf.data(), sc.outPeriod, now, tStart, sc.outRate, ramp);
+            for (uint32_t i = 0; i < sc.outPeriod; i++) {
+                if (stepTime >= 0 && res.latency < 0 && buf[i * 2] >= 0.25f) {
+                    float a = i ? buf[i * 2 - 2] : 0.0f;
+                    double x = i ? (i - 1) + (0.25 - a) / (buf[i * 2] - a) : 0.0;
+                    res.latency = tStart + x * outPeriodSeconds / sc.outPeriod + sc.outDeviceLatency - stepTime;
+                }
+                res.out.push_back(buf[i * 2]);
+            }
             if (getenv("VS_TRACE")) { BridgeStats s = bridge.stats(); static uint64_t lu=0; if (s.underruns!=lu || res.out.size() % (sc.outPeriod*20) == 0) { lu=s.underruns; std::printf("t=%.3f D=%.1f fill=%.1f err=%.3f under=%llu resync=%llu speed=%.3f\n", now-t0, s.targetFillMs, s.ringFillMs, s.timelineErrorMs, (unsigned long long)s.underruns, (unsigned long long)s.resyncs, s.speed);} }
             nextOut += outPeriodSeconds;
             outWake = std::max(now, nextOut + sc.outJitter * u(rng));
@@ -112,6 +134,15 @@ double Frequency(const Result &r, double from, double to) {
         }
     }
     return count > 0 ? count / ((last - first) / r.outRate) : 0;
+}
+
+// The typical frequency over short windows: insensitive to the odd sub-ms adjustment of D (the
+// engine eases those in over a quarter second, a few cents at most), not to a wrong pitch.
+double MedianFrequency(const Result &r, double from, double to) {
+    std::vector<double> f;
+    for (double a = from; a + 0.25 <= to; a += 0.25) f.push_back(Frequency(r, a, a + 0.25));
+    std::sort(f.begin(), f.end());
+    return f.empty() ? 0 : f[f.size() / 2];
 }
 
 void TestRamp() {
@@ -146,13 +177,13 @@ void TestSteady(double speed) {
     sc.seconds = 4;
     sc.changes = {{0.0, speed}};
     Result r = Run(sc);
-    double f = Frequency(r, 2.0, 3.9);
+    double f = MedianFrequency(r, 1.0, 3.9);
     double expected = 440.0 * speed / (1 + sc.outDriftPPM * 1e-6);
     char msg[200];
     std::snprintf(msg, sizeof msg, "steady %.0f%%: %.3f Hz (expected %.3f), glitches %llu, underruns %llu, resyncs %llu, latency %.1f ms",
                   speed * 100, f, expected, (unsigned long long)r.stats.glitches, (unsigned long long)r.stats.underruns,
                   (unsigned long long)r.stats.resyncs, r.stats.latencyMs);
-    Check(std::fabs(f / expected - 1) < 2e-4 && r.stats.glitches == 0 && r.stats.resyncs == 0, msg);
+    Check(std::fabs(f / expected - 1) < 1e-4 && r.stats.glitches == 0 && r.stats.resyncs == 0, msg);
 }
 
 void TestGlides(uint32_t dawBuffer, double outRate, uint32_t outPeriod) {
@@ -165,13 +196,81 @@ void TestGlides(uint32_t dawBuffer, double outRate, uint32_t outPeriod) {
     for (int i = 0; i < 40; i++) sc.changes.push_back({8.0 + i * 0.03, 0.5 + 1.5 * std::fabs(std::sin(i * 0.7))});
     sc.changes.push_back({9.5, 1.0});
     Result r = Run(sc);
-    double f = Frequency(r, 11.0, 11.9);
+    double f = MedianFrequency(r, 10.5, 11.9);
     char msg[240];
     std::snprintf(msg, sizeof msg, "glides (DAW %u frames, output %.0f Hz / %u): end pitch %.3f Hz, glitches %llu, underruns %llu, resyncs %llu, max latency %.1f ms",
                   dawBuffer, outRate, outPeriod, f, (unsigned long long)r.stats.glitches, (unsigned long long)r.stats.underruns,
                   (unsigned long long)r.stats.resyncs, r.stats.latencyMs);
     // Start-up primes once (one underrun-free resync is not counted); glides must be clean.
     Check(r.stats.glitches == 0 && r.stats.resyncs == 0 && r.stats.underruns <= 1 && std::fabs(f / 440.0 - 1) < 3e-4, msg);
+}
+
+// How long a DAW buffer takes to reach the speaker, for typical output paths. The DAW renders
+// silence, then a step; the time from the DAW being asked for the step's buffer to the step's
+// midpoint at the speaker is the latency (it includes the DAW buffer, as on any interface).
+// Now and then Windows wakes the clock thread a few ms late. Short stalls must be covered by the
+// cushion. A longer one may cause one dropout (the sound pauses, then carries on where it
+// stopped); after that, D covers it and the later ones must be clean.
+void TestStalls(double stall, uint64_t maxDropouts) {
+    Scenario sc;
+    sc.outRate = 48000;
+    sc.outPeriod = 64;
+    sc.outAhead = 1;
+    sc.dawBuffer = 128;
+    sc.clockJitter = 0.0003;
+    sc.outJitter = 0.0002;
+    sc.seconds = 40;
+    sc.stallEvery = 1.7;
+    sc.stallSeconds = stall;
+    sc.changes = {{0.0, 1.0}};
+    Result r = Run(sc);
+    char msg[200];
+    std::snprintf(msg, sizeof msg, "%.0f ms clock stalls every 1.7 s for 40 s: %llu cycles short, %llu resyncs, latency now %.1f ms",
+                  stall * 1000, (unsigned long long)r.stats.underruns, (unsigned long long)r.stats.resyncs, r.stats.latencyMs);
+    Check(r.stats.underruns <= maxDropouts && r.stats.resyncs == 0 && r.stats.latencyMs < stall * 1000 + 10, msg);
+}
+
+struct OutputModel {
+    const char *name;
+    uint32_t period;          // frames at 48 kHz
+    double ahead;             // periods queued ahead
+    double deviceLatency;     // seconds after leaving our buffer (Windows' mixer, converters...)
+    double maxLatencyMs;      // at 100%, DAW buffer 128: fail above this
+};
+
+void TestLatency() {
+    const OutputModel models[] = {
+        {"WASAPI shared (10 ms)", 480, 1, 0.013, 45},
+        {"WASAPI shared (5 ms)", 240, 1, 0.008, 25},
+        {"WASAPI exclusive (3 ms)", 144, 1, 0.0015, 15},
+        {"ASIO 128", 128, 1, 0.002, 14},
+        {"ASIO 64", 64, 1, 0.0015, 12},
+    };
+    for (const OutputModel &m : models) {
+        for (uint32_t daw : {128u, 256u}) {
+            char line[300];
+            int n = std::snprintf(line, sizeof line, "latency, %-24s DAW %3u:", m.name, daw);
+            bool ok = true;
+            for (double speed : {0.5, 1.0, 2.0}) {
+                Scenario sc;
+                sc.dawBuffer = daw;
+                sc.outRate = 48000;
+                sc.outPeriod = m.period;
+                sc.outAhead = m.ahead;
+                sc.outDeviceLatency = m.deviceLatency;
+                sc.clockJitter = 0.0005;
+                sc.outJitter = 0.0003;
+                sc.seconds = 12;
+                sc.stepAt = 11;
+                sc.changes = {{0.0, speed}};
+                Result r = Run(sc);
+                n += std::snprintf(line + n, sizeof line - n, "  %3.0f%% %5.1f ms", speed * 100, r.latency * 1000);
+                if (r.latency <= 0 || r.stats.underruns > 1 || r.stats.resyncs > 0) ok = false;
+                if (speed == 1.0 && daw == 128 && r.latency * 1000 > m.maxLatencyMs) ok = false;
+            }
+            Check(ok, line);
+        }
+    }
 }
 
 void TestRecorder() {
@@ -201,6 +300,9 @@ int main() {
     TestGlides(32, 48000, 144);
     TestGlides(1024, 96000, 960);
     TestRecorder();
+    TestStalls(0.003, 0);
+    TestStalls(0.012, 12);       // one stall's worth of 1.3 ms cycles
+    TestLatency();
     std::printf(failures ? "\n%d FAILED\n" : "\nall passed\n", failures);
     return failures ? 1 : 0;
 }

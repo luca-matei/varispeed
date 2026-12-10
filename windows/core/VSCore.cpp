@@ -90,21 +90,27 @@ double TickClock::tick(double now, uint32_t frames, double rate, const Ramp &ram
 namespace {
 constexpr int kChannels = 2;
 constexpr double kResyncSeconds = 0.03;        // position error beyond this -> jump instead of correcting
-constexpr double kInitialDelay = 0.015;
-constexpr double kMinDelay = 0.002;
+constexpr double kMinDelay = 0.001;
 constexpr double kMaxDelay = 0.2;
-constexpr double kLowSlackSeconds = 0.001;     // spare input below this -> lengthen D a little
-constexpr double kDelayStepUp = 0.001;
-constexpr double kDelayDecayPerSecond = 0.001; // shorten D this fast while there's plenty of slack
-constexpr double kDecaySlackSeconds = 0.003;
-constexpr double kSlackWindowSeconds = 2.0;
-constexpr double kMaxDelayStep = 0.005;
+// D's hard minimum: the output's buffer, the resampler's look-ahead, and this much for the clock
+// thread waking a little late (it hands each DAW buffer over at the start of the next one).
+constexpr double kWakeMarginSeconds = 0.0005;
+// D adapts so that the spare input (slack) just before each DAW buffer arrives stays between
+// lo = kLowSlackSeconds + cushion and lo + kSlackHysteresisSeconds.
+constexpr double kLowSlackSeconds = 0.0005;
+constexpr double kSlackHysteresisSeconds = 0.001;
+constexpr double kSlackWindowSeconds = 2.0;    // slack is judged by its minimum over this long
+constexpr double kDelayDecayStep = 0.0005;     // shorten D by at most this per window
+constexpr double kMaxDelayStep = 0.025;        // lengthen D by at most this per step
+// Don't shorten D again this soon after lengthening it; after a dropout, wait longer, so a
+// system that stalls now and then keeps the latency that covers its stalls.
+constexpr double kHoldAfterStepUpSeconds = 10;
+constexpr double kHoldAfterDropoutSeconds = 120;
 constexpr double kBigSlackSeconds = 0.03;
 constexpr double kInputPausedSeconds = 0.1;    // no input for this long -> output silence, don't adapt
-// D >= this many DAW buffers. Each buffer is stamped with the time it became available, so
-// this only covers the clock thread waking late; the adaptive part does the rest.
-constexpr double kChunkFloorFactor = 0.5;
-constexpr uint32_t kMaxChunk = 4096;
+// The output buffer is resampled in pieces of at most this long, each at one exact ratio, so
+// speed glides come out as many tiny steps (inaudible) and the read position stays exact.
+constexpr double kMaxChunkSeconds = 0.0025;
 constexpr double kPi = 3.14159265358979323846;
 
 int SrcType(Quality q) {
@@ -115,7 +121,8 @@ int SrcType(Quality q) {
     }
 }
 
-// Approximate group delay of libsamplerate's sinc filters, in input frames.
+// Half the length of libsamplerate's sinc filters, in input frames: how far ahead of its
+// position the resampler reads.
 double SrcDelayFrames(Quality q) {
     switch (q) {
         case Quality::Medium: return 22438.0 / 491.0;
@@ -151,9 +158,13 @@ void Bridge::configure(double inputRate, uint32_t inputBufferFrames) {
     if (src_) src_reset(src_);
     primed_ = false;
     playPos_ = errLP_ = 0;
-    delay_ = kInitialDelay;
+    delay_ = 0;                                // set just above the minimum on the first cycle
     minSlack_ = 1.0;
-    clock_ = slackWindowStart_ = lastStepUpTime_ = 0;
+    clock_ = slackWindowStart_ = 0;
+    holdUntil_ = 0;
+    stalled_ = false;
+    lowSince_ = -1;
+    lowestSlack_ = 0;
     glitchWarmup_ = 4096;
 }
 
@@ -202,7 +213,8 @@ void Bridge::reset() {
     if (src_) src_reset(src_);
     primed_ = false;
     histFloor_ = histCount_.load(std::memory_order_acquire);   // old timeline no longer valid
-    delay_ = kInitialDelay;
+    delay_ = 0;
+    stalled_ = false;
     glitchWarmup_ = 4096;
     resets_.fetch_add(1, std::memory_order_relaxed);
 }
@@ -212,11 +224,13 @@ void Bridge::requestReset() { resetRequested_.store(true, std::memory_order_rele
 void Bridge::render(float *out, uint32_t frames, double now, double tStart, double outputRate,
                     const Ramp &ramp) {
     double t0 = cpuClock ? cpuClock() : 0.0;
+    uint32_t maxChunk = std::max<uint32_t>(16, uint32_t(outputRate * kMaxChunkSeconds));
+    uint32_t pieces = (frames + maxChunk - 1) / maxChunk;
     uint32_t done = 0;
-    while (done < frames) {
-        uint32_t n = std::min(frames - done, kMaxChunk);
-        double offset = done / outputRate;
-        renderChunk(out + size_t(done) * kChannels, n, now + offset, tStart + offset, outputRate, ramp);
+    for (uint32_t i = 0; i < pieces; i++) {
+        uint32_t n = (frames - done) / (pieces - i);
+        // Every piece is rendered now; only its place on the output's timeline moves on.
+        renderChunk(out + size_t(done) * kChannels, n, now, tStart + done / outputRate, outputRate, ramp);
         done += n;
     }
     if (cpuClock && frames)
@@ -251,17 +265,30 @@ uint32_t Bridge::renderChunk(float *res, uint32_t frames, double now, double tSt
         primed_ = false;
     }
 
-    // D can never be less than how far ahead of now the output plays (its buffer), plus a fraction
-    // of a DAW buffer and the resampler's look-ahead: audio for later times doesn't exist yet.
+    // D can never be less than how far ahead of now the output plays (its buffer) plus the
+    // resampler's look-ahead: audio for later times doesn't exist yet.
     double lookaheadEstimate = resamplerDelayFrames_ * std::max(1.0, inRate / outRate) + 8.0;
-    double floor = (tEnd - now) + kChunkFloorFactor * inBufferFrames_ / inRate + lookaheadEstimate / inRate;
+    double floor = (tEnd - now) + kWakeMarginSeconds + lookaheadEstimate / inRate;
+    double lo = kLowSlackSeconds + cushionMs / 1000.0;
+    double hi = lo + kSlackHysteresisSeconds;
+    if (delay_ <= 0) delay_ = floor + hi;      // fresh start: just above the minimum
     delay_ = std::clamp(std::max(delay_, floor), kMinDelay, kMaxDelay);
 
     if (!inputPaused && positionAt(tStart - delay_, inRate, &p0) && positionAt(tEnd - delay_, inRate, &p1) && p1 > p0) {
         double lookahead = resamplerDelayFrames_ * std::max(1.0, (p1 - p0) / frames) + 8.0;
 
-        // jump instead of correcting when far off (first cycle, after underruns, resets)
         double err = playPos_ - p0;                          // > 0: ahead of the timeline
+        // Playback stopped short for want of input (a stalled clock thread, an overloaded DAW):
+        // carry on from where the sound stopped, and lengthen D by the gap, like tape that
+        // paused, rather than skipping audio or catching up with a pitch bump.
+        if (primed_ && stalled_ && err < 0 && -err < kMaxDelayStep * inRate) {
+            delay_ = std::min(kMaxDelay, delay_ - err / inRate);
+            lowSince_ = -1;                                  // this stall is accounted for
+            if (!positionAt(tStart - delay_, inRate, &p0) || !positionAt(tEnd - delay_, inRate, &p1) || p1 <= p0) primed_ = false;
+            err = playPos_ - p0;
+        }
+
+        // jump instead of correcting when far off (first cycle, very long stalls, resets)
         if (!primed_ || std::fabs(err) > kResyncSeconds * inRate) {
             double minPos = double(w) - double(kRingFrames - 8192);
             double target = std::max(p0, minPos);
@@ -283,25 +310,33 @@ uint32_t Bridge::renderChunk(float *res, uint32_t frames, double now, double tSt
         double nudge = errLP_ * dt / correctionSeconds;
         double maxNudge = maxCorrection * span;
         nudge = std::clamp(nudge, -maxNudge, maxNudge);
-        double inFrames = span - nudge;
-        double ratio = std::clamp(frames / inFrames, 1.0 / 256.0, 256.0);
+        double ratio = std::clamp(frames / (span - nudge), 1.0 / 256.0, 256.0);
 
-        // how much spare input is there beyond what this cycle needs?
-        double slack = (double(w) - (playPos_ + inFrames + lookahead)) / inRate;
-        playPos_ += inFrames;
+        // How much spare input is there beyond what this cycle needs, once playback is where D
+        // puts it? (Judged at the target, so a change of D counts at once, while the steering
+        // still eases playback toward it.)
+        double slack = (double(w) - (p0 + span + lookahead)) / inRate;
         if (clock_ - slackWindowStart_ > kSlackWindowSeconds) {
-            double keep = kDecaySlackSeconds + cushionMs / 1000.0;
-            if (minSlack_ > kBigSlackSeconds + keep) delay_ -= minSlack_ - keep;   // resyncs once
-            else if (minSlack_ > keep) delay_ -= kDelayDecayPerSecond * kSlackWindowSeconds;
+            if (clock_ > holdUntil_) {
+                if (minSlack_ > kBigSlackSeconds + hi) delay_ -= minSlack_ - 0.5 * (lo + hi);   // resyncs once
+                else if (minSlack_ > hi) delay_ -= std::min(kDelayDecayStep, minSlack_ - 0.5 * (lo + hi));
+            }
             minSlack_ = slack;
             slackWindowStart_ = clock_;
         } else if (slack < minSlack_) {
             minSlack_ = slack;
         }
-        double cushion = cushionMs / 1000.0;
-        if (slack < kLowSlackSeconds + cushion && clock_ - lastStepUpTime_ > 0.05) {
-            delay_ += std::min(kDelayStepUp - std::min(0.0, slack), kMaxDelayStep);
-            lastStepUpTime_ = clock_;
+        // Too little spare input: lengthen D by the worst shortfall of the episode (a stalled
+        // clock thread runs it down for as long as the stall lasts), once the episode is over.
+        if (slack < lo) {
+            if (lowSince_ < 0) { lowSince_ = clock_; lowestSlack_ = slack; }
+            lowestSlack_ = std::min(lowestSlack_, slack);
+        }
+        if (lowSince_ >= 0 && (slack >= lo || clock_ - lowSince_ > 0.05)) {
+            delay_ += std::clamp(0.5 * (lo + hi) - lowestSlack_, 0.00025, kMaxDelayStep);
+            holdUntil_ = std::max(holdUntil_, clock_ + kHoldAfterStepUpSeconds);
+            lowSince_ = slack < lo ? clock_ : -1.0;
+            lowestSlack_ = slack;
         }
         delay_ = std::clamp(std::max(delay_, floor), kMinDelay, kMaxDelay);
 
@@ -322,13 +357,21 @@ uint32_t Bridge::renderChunk(float *res, uint32_t frames, double now, double tSt
             d.output_frames = long(frames - produced);
             d.end_of_input = 0;
             d.src_ratio = ratio;
+            // A step to the new ratio (libsamplerate would otherwise ease into it over the
+            // call, and read a little more or less input than playPos_ accounts for).
+            src_set_ratio(src_, ratio);
             if (src_process(src_, &d) != 0) break;
             r += uint64_t(d.input_frames_used);
             produced += uint32_t(d.output_frames_gen);
             if (d.input_frames_used == 0 && d.output_frames_gen == 0) break;   // starved
         }
         readPos_.store(r, std::memory_order_release);
-        if (produced < frames) underruns_.fetch_add(1, std::memory_order_relaxed);
+        playPos_ += produced / ratio;              // exactly where the resampler now stands
+        stalled_ = produced < frames;
+        if (stalled_) {
+            underruns_.fetch_add(1, std::memory_order_relaxed);
+            holdUntil_ = clock_ + kHoldAfterDropoutSeconds;   // keep the D this leads to for a while
+        }
         statSpeed_.store(span / dt / inNominal, std::memory_order_relaxed);
         statErr_.store(err / inRate, std::memory_order_relaxed);
     }
@@ -370,8 +413,9 @@ BridgeStats Bridge::stats() const {
     s.timelineErrorMs = statErr_.load() * 1000.0;
     s.ringFillMs = statFill_.load() * 1000.0;
     s.targetFillMs = statTarget_.load() * 1000.0;
-    double inRate = s.inputRate * (s.speed > 0 ? s.speed : 1.0);
-    s.latencyMs = s.targetFillMs + (inRate > 0 ? resamplerDelayFrames_ / inRate * 1000.0 : 0.0);
+    // The resampler's output is centred on playPos_ (it looks ahead rather than lagging), so
+    // a frame stamped t plays at exactly t + D.
+    s.latencyMs = s.targetFillMs;
     s.cpuLoad = statCpu_.load();
     s.underruns = underruns_.load();
     s.overflows = overflows_.load();

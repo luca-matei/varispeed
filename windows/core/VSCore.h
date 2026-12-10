@@ -83,7 +83,7 @@ struct BridgeStats {
     double speed = 0;                       // playback speed in the last output cycle
     double timelineErrorMs = 0;             // play position minus the stamped timeline
     double ringFillMs = 0, targetFillMs = 0;
-    double latencyMs = 0;                   // D + resampler delay
+    double latencyMs = 0;                   // D: stamped time to leaving the output buffer
     double cpuLoad = 0;
     uint64_t underruns = 0, overflows = 0, resets = 0, resyncs = 0, glitches = 0;
     uint64_t inputCycles = 0, outputCycles = 0;
@@ -91,7 +91,8 @@ struct BridgeStats {
 
 class Bridge {
 public:
-    explicit Bridge(Quality q = Quality::Best);
+    // Medium: 121 dB SNR, flat to 90% of Nyquist, ~1 ms look-ahead (Best needs ~3 ms).
+    explicit Bridge(Quality q = Quality::Medium);
     ~Bridge();
     Bridge(const Bridge &) = delete;
     Bridge &operator=(const Bridge &) = delete;
@@ -113,9 +114,9 @@ public:
     void resetCounters();
     BridgeStats stats() const;
 
-    double cushionMs = 5.0;                 // spare audio kept beyond the measured minimum
+    double cushionMs = 1.0;                 // spare audio kept beyond the measured minimum
     double errorSmoothingSeconds = 0.04;    // low-pass on the position error
-    double correctionSeconds = 0.1;         // remove a position error over about this long
+    double correctionSeconds = 0.25;        // remove a position error over about this long
     double maxCorrection = 0.06;            // max rate change the steering may apply
 
 private:
@@ -145,7 +146,9 @@ private:
     // output-thread state
     bool primed_ = false;
     double playPos_ = 0, errLP_ = 0, delay_ = 0;
-    double minSlack_ = 1.0, slackWindowStart_ = 0, lastStepUpTime_ = 0, clock_ = 0;
+    double minSlack_ = 1.0, slackWindowStart_ = 0, clock_ = 0;
+    double holdUntil_ = 0, lowSince_ = -1, lowestSlack_ = 0;
+    bool stalled_ = false;                  // the last cycle ran out of input
     double resamplerDelayFrames_ = 0;
     float glitchX1_ = 0, glitchX2_ = 0, glitchPeak_ = 0;
     int glitchWarmup_ = 0;
