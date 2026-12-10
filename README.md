@@ -2,7 +2,7 @@
 
 ### THIS IS 100% VIBE CODED. USE AT YOUR OWN RISK. I DIDN'T EVEN LOOK AT THE CODE.
 
-**Tape-style varispeed for your whole DAW on macOS.** Slow down or speed up everything your DAW plays (playhead, automation, synths, plugins, effect tails) with the pitch following the speed, like a tape machine. It's like Logic Pro's Varispeed, but for Ableton Live or any other DAW.
+**Tape-style varispeed for your whole DAW on macOS** (and now [Windows](windows/README.md): download the installer from [Releases](https://github.com/luca-matei/varispeed/releases)). Slow down or speed up everything your DAW plays (playhead, automation, synths, plugins, effect tails) with the pitch following the speed, like a tape machine. It's like Logic Pro's Varispeed, but for Ableton Live or any other DAW.
 
 - **50% to 200% speed** (−12 to +12 semitones), changed live while playing
 - **Smooth, tape-like glides** between speeds, as quick as your DAW's buffer size allows without glitching
@@ -101,6 +101,7 @@ This removes the driver, the app and its settings, then restarts Core Audio once
 ## For developers
 
 ```
+windows/     The Windows port: an ASIO driver, a tray app and a portable engine (see windows/README.md)
 driver/      Modified BlackHole (Core Audio HAL plug-in) with the variable-speed clock
 bridge/      C engine: Varispeed input → lock-free ring → libsamplerate → output device; WAV recorder
 app/         SwiftUI menu bar app (hosts the bridge, controls the driver)
