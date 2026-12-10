@@ -2,6 +2,8 @@ name: Windows
 
 on:
   push:
+    branches: ["**"]
+    tags: ["windows-v*"]          # pushing a windows-vX.Y.Z tag publishes a release with the installer
     paths: ["windows/**", "third_party/**", ".github/workflows/windows.yml"]
   pull_request:
     paths: ["windows/**", "third_party/**", ".github/workflows/windows.yml"]
@@ -10,6 +12,8 @@ on:
 jobs:
   msvc:
     runs-on: windows-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
       - name: Build
@@ -26,7 +30,9 @@ jobs:
         run: |
           $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\iscc.exe"
           if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress; $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\iscc.exe" }
-          & $iscc /DBuildDir="$PWD\build\windows\Release" windows\installer\Varispeed.iss
+          $version = "1.0.0"
+          if ("${{ github.ref }}" -like "refs/tags/windows-v*") { $version = "${{ github.ref_name }}".Substring(9) }
+          & $iscc /DBuildDir="$PWD\build\windows\Release" /DAppVersion="$version" windows\installer\Varispeed.iss
           if ($LASTEXITCODE) { exit 1 }
       - uses: actions/upload-artifact@v4
         with:
@@ -36,6 +42,16 @@ jobs:
             build/windows/Release/VarispeedASIO.dll
             build/windows/Release/Varispeed.exe
             build/windows/Release/vsasiohost.exe
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/windows-v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "${{ github.ref_name }}"
+          gh release create $tag build/installer/VarispeedSetup.exe --repo "${{ github.repository }}" `
+            --title "Varispeed for Windows $($tag.Substring(9))" `
+            --notes "Run **VarispeedSetup.exe** to install or update (close your DAW first). Then pick the **Varispeed** ASIO driver in your DAW. See [windows/README.md](https://github.com/${{ github.repository }}/blob/main/windows/README.md)."
 
   mingw:
     runs-on: ubuntu-latest

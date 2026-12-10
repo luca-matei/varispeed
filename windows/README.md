@@ -23,19 +23,23 @@ It's a normal user-mode ASIO driver (a DLL), not a kernel driver, so it doesn't 
 
 ## Install
 
-**With the installer:** run `VarispeedSetup.exe`. The CI build makes it: open the latest successful [Windows workflow run](../../../actions/workflows/windows.yml) and download the **Varispeed-Windows** artifact.
+**With the installer:** download `VarispeedSetup.exe` from the [latest Windows release](https://github.com/luca-matei/varispeed/releases) and run it. Windows may show a SmartScreen warning because the installer isn't code-signed: click **More info → Run anyway**.
 
 **From source** (Visual Studio 2022 or its free Build Tools, with *Desktop development with C++*). In a *Developer PowerShell for VS 2022*:
 
 ```powershell
-git clone https://github.com/undulaemusic/Varispeed.git
-cd Varispeed
+git clone https://github.com/luca-matei/varispeed.git
+cd varispeed
 powershell -ExecutionPolicy Bypass -File windows\build.ps1 -Install
 ```
 
 Either way, Varispeed is installed to `C:\Program Files\Varispeed`, the ASIO driver is registered, and the app opens. Look for the **dial icon** in the notification area (you may need to click **^** to see it, and you can drag it onto the taskbar to keep it visible).
 
 The installer never changes your default audio devices or touches any other audio driver.
+
+## Update
+
+Close your DAW, then run the newer `VarispeedSetup.exe` from the [releases page](https://github.com/luca-matei/varispeed/releases). It replaces the old version in place and keeps your settings and recordings. (If a DAW still had the driver open, Windows finishes the update at the next restart.)
 
 ## Set up your DAW
 
@@ -106,6 +110,7 @@ windows/
   installer/  Inno Setup script for VarispeedSetup.exe
 ```
 
+- **Release:** push a tag `windows-vX.Y.Z` (e.g. `git tag windows-v1.0.1 && git push origin windows-v1.0.1`). The workflow builds, tests, and publishes a GitHub release with `VarispeedSetup.exe` for that version.
 - **Build:** `windows\build.ps1` (Visual Studio + CMake), or cross-compile from Linux/macOS with `windows/build_mingw.sh`. The [Windows workflow](../.github/workflows/windows.yml) builds with both, runs the tests, loads the driver on a Windows machine, and builds the installer.
 - **Test the engine anywhere:** `windows/tests/build_linux.sh` simulates a DAW and an output device with clock drift and wake-up jitter, glides the speed around, and checks that there are no glitches, no dropouts and that the pitch follows the speed exactly.
 - The engine is a port of the macOS bridge (`bridge/VSBridge.c`). The big difference is that the driver owns the clock. Each DAW buffer is stamped with the exact time it joins the Varispeed timeline, and the output follows the exact speed curve. So the macOS driver's workarounds for Core Audio's clock estimation aren't needed. Glides keep the same shape (linear in 1/speed) and about the same speed: an octave takes 0.4 s down and 0.8 s up.
