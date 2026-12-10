@@ -48,6 +48,8 @@ add_executable(Varispeed WIN32 app/VarispeedApp.cpp app/app.rc)
 target_link_libraries(Varispeed PRIVATE vscore vsdevices ole32 oleaut32 uuid shell32 comctl32 advapi32 gdi32 user32 shlwapi)
 if(MINGW)
     target_link_options(Varispeed PRIVATE -municode)   # wWinMain
+elseif(MSVC)
+    target_link_options(Varispeed PRIVATE /MANIFEST:NO)   # app.rc embeds app.manifest
 endif()
 
 add_executable(vsasiohost tools/vsasiohost.cpp)
