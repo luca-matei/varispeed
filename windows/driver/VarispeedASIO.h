@@ -3,18 +3,20 @@
 // Your DAW picks "Varispeed" as its ASIO driver. The driver asks the DAW for each buffer on a
 // clock that runs slower or faster than real time (TickClock), so the whole DAW engine runs at
 // that speed without knowing. Every buffer the DAW renders goes into the Bridge, which plays it
-// on your real output device in real time through WASAPI, resampled so the pitch follows the
-// speed, like tape. A control thread follows the tray app (speed, output device, recording)
+// on your real output device in real time (through your interface's own ASIO driver, or
+// WASAPI), resampled so the pitch follows the speed, like tape. A control thread follows the tray app (speed, output device, recording)
 // through shared memory, and publishes the driver's status back to it.
 #pragma once
 
+#include "../common/VSDevices.h"
 #include "../common/VSShared.h"
 #include "../core/VSCore.h"
 #include "../core/VSRecorder.h"
-#include "WasapiOutput.h"
+#include "AudioOutput.h"
 #include "asio.h"
 
 #include <atomic>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -76,6 +78,7 @@ private:
     void controlLoop();
     void startOutputLocked();
     void stopOutputLocked();
+    bool outputRunning() const { return output_ && output_->running(); }
     void startRecording();
     void stopRecording();
     void publishStatus();
@@ -87,9 +90,10 @@ private:
     Ramp ramp_;
     Bridge bridge_;
     Recorder recorder_;
-    WasapiOutput output_;
+    std::unique_ptr<AudioOutput> output_;   // replaced by the control thread only, under outputMutex_
+    std::atomic<double> outputLatency_{0};  // the output device's latency, for getLatencies()
     Settings settings_;
-    std::mutex outputMutex_;           // output_ is started/stopped by the host thread and the control thread
+    std::mutex outputMutex_;           // output_ is stopped by the host thread, started by the control thread
     std::mutex statusMutex_;           // one status writer at a time
 
     // buffers
@@ -99,7 +103,6 @@ private:
     float *outBuffers_[kChannels][2] = {};
     float *inBuffers_[kChannels][2] = {};
     bool timeInfoMode_ = false;
-    bool outputReadySeen_ = false;
 
     // clock thread
     std::thread clockThread_;

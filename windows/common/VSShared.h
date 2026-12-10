@@ -1,7 +1,8 @@
 // Varispeed for Windows: how the tray app and the ASIO driver (running inside the DAW) talk.
 //
 //   * Settings (output device, outputs, recordings folder) live in the registry under
-//     HKCU\Software\Varispeed. The app writes them, then bumps VSShared::configSeq.
+//     HKCU\Software\Varispeed. The app writes them, then bumps VSShared::configSeq. The driver
+//     also leaves the channel names of ASIO outputs there, for the app to offer.
 //   * Everything live goes through a small block of named shared memory: the app writes the
 //     target speed and whether it wants to record; the driver publishes its status.
 //   * The app signals kWakeEventName after every change so the driver reacts at once.
@@ -18,14 +19,24 @@
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include <vector>
 
 namespace vs {
 
-constexpr const wchar_t *kSharedName = L"Local\\Varispeed.Control.v1";
-constexpr const wchar_t *kWakeEventName = L"Local\\Varispeed.Wake.v1";
+// v2: output kinds, buffer and channel count in the status. (A DAW still running a v1 driver
+// simply doesn't show up in a v2 app until it reloads the driver.)
+constexpr const wchar_t *kSharedName = L"Local\\Varispeed.Control.v2";
+constexpr const wchar_t *kWakeEventName = L"Local\\Varispeed.Wake.v2";
 constexpr const wchar_t *kRegistryKey = L"Software\\Varispeed";
+constexpr const wchar_t *kChannelNamesKey = L"Software\\Varispeed\\OutputChannels";
 constexpr uint32_t kSharedMagic = 0x56535044;   // 'VSPD'
-constexpr uint32_t kSharedVersion = 1;
+constexpr uint32_t kSharedVersion = 2;
+
+// Output device IDs: a WASAPI endpoint ID, or "asio:" followed by an ASIO driver's CLSID.
+constexpr const wchar_t *kAsioPrefix = L"asio:";
+inline bool IsAsioId(const std::wstring &id) { return id.compare(0, 5, kAsioPrefix) == 0; }
+
+enum OutputKind : int32_t { kOutputNone = 0, kOutputShared = 1, kOutputExclusive = 2, kOutputAsio = 3 };
 
 // The driver's status, published under a sequence lock (odd while being written).
 struct VSStatus {
@@ -36,8 +47,12 @@ struct VSStatus {
     int32_t outputRunning;           // passthrough to the output device is playing
     int32_t recording, saving;
     double outputSampleRate;
-    double latencyMs;                // DAW buffer to speaker, roughly
+    double latencyMs;                // the DAW being asked for a buffer to hearing it
     uint64_t dropouts;               // underruns + resyncs since the output started
+    int32_t outputKind;              // OutputKind
+    int32_t outputBufferFrames;      // the output device's own buffer
+    int32_t outputChannels;
+    int32_t reserved;
     double recordSeconds;
     uint32_t takeSeq;                // bumped when a take has been saved
     wchar_t outputName[128];
@@ -119,8 +134,9 @@ private:
 
 struct Settings {
     bool outputEnabled = true;
-    std::wstring outputDeviceId;     // WASAPI endpoint ID; empty = Windows' default output
+    std::wstring outputDeviceId;     // WASAPI endpoint ID or asio:{CLSID}; empty = Windows' default
     int outputLeftChannel = 0;       // 0-based; right is +1
+    bool outputExclusive = false;    // WASAPI devices: exclusive mode (lower latency)
     std::wstring recordingsFolder;   // empty = default (Music\Varispeed Recordings)
 };
 
@@ -145,6 +161,7 @@ inline Settings LoadSettings() {
     DWORD v;
     if (RegReadDword(key, L"OutputEnabled", &v)) s.outputEnabled = v != 0;
     if (RegReadDword(key, L"OutputLeftChannel", &v)) s.outputLeftChannel = int(v);
+    if (RegReadDword(key, L"OutputExclusive", &v)) s.outputExclusive = v != 0;
     s.outputDeviceId = RegReadString(key, L"OutputDeviceId");
     s.recordingsFolder = RegReadString(key, L"RecordingsFolder");
     RegCloseKey(key);
@@ -158,6 +175,8 @@ inline void SaveSettings(const Settings &s) {
     RegSetValueExW(key, L"OutputEnabled", 0, REG_DWORD, reinterpret_cast<const BYTE *>(&v), sizeof v);
     v = DWORD(s.outputLeftChannel);
     RegSetValueExW(key, L"OutputLeftChannel", 0, REG_DWORD, reinterpret_cast<const BYTE *>(&v), sizeof v);
+    v = s.outputExclusive ? 1 : 0;
+    RegSetValueExW(key, L"OutputExclusive", 0, REG_DWORD, reinterpret_cast<const BYTE *>(&v), sizeof v);
     auto putString = [&](const wchar_t *name, const std::wstring &value) {
         if (value.empty()) { RegDeleteValueW(key, name); return; }
         RegSetValueExW(key, name, 0, REG_SZ, reinterpret_cast<const BYTE *>(value.c_str()), DWORD((value.size() + 1) * sizeof(wchar_t)));
@@ -165,6 +184,37 @@ inline void SaveSettings(const Settings &s) {
     putString(L"OutputDeviceId", s.outputDeviceId);
     putString(L"RecordingsFolder", s.recordingsFolder);
     RegCloseKey(key);
+}
+
+// Channel names of an output device, as the driver last saw them (ASIO drivers can only be asked
+// while open, and only one program can have most of them open).
+inline void SaveChannelNames(const std::wstring &deviceId, const std::vector<std::wstring> &names) {
+    HKEY key;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, kChannelNamesKey, 0, nullptr, 0, KEY_WRITE, nullptr, &key, nullptr) != ERROR_SUCCESS) return;
+    std::wstring multi;
+    for (const auto &n : names) multi += (n.empty() ? std::wstring(L" ") : n) + L'\0';
+    multi += L'\0';
+    RegSetValueExW(key, deviceId.c_str(), 0, REG_MULTI_SZ, reinterpret_cast<const BYTE *>(multi.data()), DWORD(multi.size() * sizeof(wchar_t)));
+    RegCloseKey(key);
+}
+
+inline std::vector<std::wstring> LoadChannelNames(const std::wstring &deviceId) {
+    std::vector<std::wstring> names;
+    HKEY key;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, kChannelNamesKey, 0, KEY_READ, &key) != ERROR_SUCCESS) return names;
+    DWORD type = 0, size = 0;
+    if (RegQueryValueExW(key, deviceId.c_str(), nullptr, &type, nullptr, &size) == ERROR_SUCCESS && type == REG_MULTI_SZ && size < 65536) {
+        std::wstring buf(size / sizeof(wchar_t) + 2, L'\0');
+        if (RegQueryValueExW(key, deviceId.c_str(), nullptr, &type, reinterpret_cast<BYTE *>(&buf[0]), &size) == ERROR_SUCCESS) {
+            for (size_t i = 0; i < buf.size() && buf[i];) {
+                size_t end = buf.find(L'\0', i);
+                names.push_back(buf.substr(i, end - i));
+                i = end + 1;
+            }
+        }
+    }
+    RegCloseKey(key);
+    return names;
 }
 
 // Music\Varispeed Recordings

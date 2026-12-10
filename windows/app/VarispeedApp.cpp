@@ -22,6 +22,7 @@
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
+#include <cwctype>
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -39,7 +40,7 @@ enum : int {
     IDC_DOWN12, IDC_DOWN1, IDC_UP1, IDC_UP12, IDC_RESET, IDC_SEP1,
     IDC_RECORD, IDC_RECORD_TEXT, IDC_TAKE_HINT, IDC_TAKE, IDC_REC_PROBLEM,
     IDC_SAVE_LABEL, IDC_FOLDER, IDC_FOLDER_DEFAULT, IDC_FOLDER_CHANGE, IDC_SEP2,
-    IDC_OUTPUT_ON, IDC_DEVICE, IDC_CHANNELS, IDC_OUTPUT_STATUS, IDC_SEP3, IDC_QUIT,
+    IDC_OUTPUT_ON, IDC_DEVICE, IDC_CHANNELS, IDC_EXCLUSIVE, IDC_OUTPUT_STATUS, IDC_SEP3, IDC_QUIT,
     IDC_EDIT,
     IDM_OPEN = 300, IDM_RESET, IDM_STARTUP, IDM_QUIT,
 };
@@ -81,8 +82,10 @@ struct App {
 
     SharedBlock shared;
     Settings settings;
-    std::vector<OutputDeviceInfo> devices;
+    std::vector<OutputDeviceInfo> devices;     // Windows output devices, then ASIO drivers
     std::wstring defaultDeviceId;
+    bool haveAsio = false;
+    int channelsShown = 0;                     // channel count the outputs list was built for
     double targetSpeed = 1.0;
     VSStatus status{};
     bool driverAlive = false;
@@ -580,6 +583,7 @@ void CreateControls() {
     Make(L"BUTTON", L"Output to device", WS_TABSTOP | BS_AUTOCHECKBOX, IDC_OUTPUT_ON);
     Make(L"COMBOBOX", L"", WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST, IDC_DEVICE);
     Make(L"COMBOBOX", L"", WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST, IDC_CHANNELS);
+    Make(L"BUTTON", L"Exclusive mode (lower latency; other apps can't use this device)", WS_TABSTOP | BS_AUTOCHECKBOX | BS_MULTILINE, IDC_EXCLUSIVE, app.fontSmall);
     Make(L"STATIC", L"", SS_LEFT, IDC_OUTPUT_STATUS, app.fontSmall);
     Make(L"STATIC", L"", SS_ETCHEDHORZ, IDC_SEP3);
     Make(L"BUTTON", L"Quit Varispeed", WS_TABSTOP | BS_PUSHBUTTON, IDC_QUIT);
@@ -598,6 +602,8 @@ void CreateControls() {
     AddTip(IDC_TAKE, L"Drag into your DAW");
     AddTip(IDC_FOLDER, L"Show in File Explorer");
     AddTip(IDC_FOLDER_DEFAULT, L"Go back to Music\\Varispeed Recordings");
+    AddTip(IDC_EXCLUSIVE, L"Plays straight to the device, skipping Windows' mixer: other apps go silent on it meanwhile");
+    AddTip(IDC_DEVICE, L"Your interface's ASIO driver gives the lowest latency");
 }
 
 bool Visible(int id) { return IsWindowVisible(Ctl(id)) != FALSE; }
@@ -689,6 +695,10 @@ void Layout() {
     y += S(30);
     place(IDC_CHANNELS, pad, y, inner, S(300));
     y += S(32);
+    if (Visible(IDC_EXCLUSIVE)) {
+        place(IDC_EXCLUSIVE, pad, y, inner, S(34));
+        y += S(38);
+    }
     if (Visible(IDC_OUTPUT_STATUS)) {
         int h = TextHeight(app.fontSmall, ControlText(IDC_OUTPUT_STATUS), inner);
         place(IDC_OUTPUT_STATUS, pad, y, inner, h);
@@ -706,8 +716,20 @@ void Layout() {
 
 // ---- panel: contents
 
+std::wstring DeviceLabel(const OutputDeviceInfo &d) {
+    if (!d.asio) return d.name;
+    std::wstring upper = d.name;
+    for (auto &c : upper) c = wchar_t(towupper(c));
+    return upper.find(L"ASIO") == std::wstring::npos ? d.name + L" (ASIO)" : d.name;
+}
+
+bool SelectedIsAsio() { return IsAsioId(app.settings.outputDeviceId); }
+
 void FillDevices() {
     app.devices = ListOutputDevices(&app.defaultDeviceId);
+    std::vector<OutputDeviceInfo> asio = ListAsioDrivers();
+    app.haveAsio = !asio.empty();
+    app.devices.insert(app.devices.end(), asio.begin(), asio.end());
     HWND combo = Ctl(IDC_DEVICE);
     SendMessageW(combo, CB_RESETCONTENT, 0, 0);
     std::wstring defaultName;
@@ -716,7 +738,7 @@ void FillDevices() {
     SendMessageW(combo, CB_ADDSTRING, 0, LPARAM(first.c_str()));
     int selected = app.settings.outputDeviceId.empty() ? 0 : -1;
     for (size_t i = 0; i < app.devices.size(); i++) {
-        SendMessageW(combo, CB_ADDSTRING, 0, LPARAM(app.devices[i].name.c_str()));
+        SendMessageW(combo, CB_ADDSTRING, 0, LPARAM(DeviceLabel(app.devices[i]).c_str()));
         if (app.devices[i].id == app.settings.outputDeviceId) selected = int(i) + 1;
     }
     if (selected < 0) {
@@ -734,14 +756,21 @@ int SelectedDeviceChannels() {
 void FillChannels() {
     HWND combo = Ctl(IDC_CHANNELS);
     SendMessageW(combo, CB_RESETCONTENT, 0, 0);
-    int n = SelectedDeviceChannels();
+    // ASIO drivers name their outputs; Varispeed learns the names the first time it plays
+    // through one.
+    std::vector<std::wstring> names;
+    if (SelectedIsAsio()) names = LoadChannelNames(app.settings.outputDeviceId);
+    int n = names.empty() ? SelectedDeviceChannels() : int(names.size());
+    app.channelsShown = n;
     int selected = 0, index = 0;
     for (int left = 0; left < std::max(n - 1, 1); left += 2, index++) {
         std::wstring name = Format(L"Outputs %d–%d", left + 1, left + 2);
+        if (left + 1 < int(names.size())) name = names[size_t(left)] + L" + " + names[size_t(left) + 1];
         SendMessageW(combo, CB_ADDSTRING, 0, LPARAM(name.c_str()));
         if (left == app.settings.outputLeftChannel) selected = index;
     }
     SendMessageW(combo, CB_SETCURSEL, WPARAM(selected), 0);
+    Button_SetCheck(Ctl(IDC_EXCLUSIVE), app.settings.outputExclusive ? BST_CHECKED : BST_UNCHECKED);
 }
 
 void Refresh(bool force = false) {
@@ -806,10 +835,20 @@ void Refresh(bool force = false) {
     EnableWindow(Ctl(IDC_FOLDER_CHANGE), !recording && !st.saving);
 
     Button_SetCheck(Ctl(IDC_OUTPUT_ON), app.settings.outputEnabled ? BST_CHECKED : BST_UNCHECKED);
+    show(IDC_EXCLUSIVE, !SelectedIsAsio());
+    // An ASIO output just told us its channels: offer them.
+    if (running && st.outputRunning && st.outputKind == kOutputAsio && st.outputChannels > 0 && st.outputChannels != app.channelsShown
+        && GetFocus() != Ctl(IDC_CHANNELS))
+        FillChannels();
     std::wstring outputStatus;
     if (running && app.settings.outputEnabled) {
         if (st.problem[0]) outputStatus = st.problem;
-        else if (st.outputRunning) outputStatus = Format(L"Latency %.0f ms · dropouts %llu", st.latencyMs, (unsigned long long)st.dropouts);
+        else if (st.outputRunning) {
+            outputStatus = Format(L"Latency %.0f ms · dropouts %llu", st.latencyMs, (unsigned long long)st.dropouts);
+            if (st.outputKind == kOutputShared)
+                outputStatus += app.haveAsio ? L"\nFor much less latency, choose your audio interface's ASIO driver above."
+                                             : L"\nFor less latency, turn on exclusive mode.";
+        }
     }
     if (ControlText(IDC_OUTPUT_STATUS) != outputStatus) layout = true;
     SetText(IDC_OUTPUT_STATUS, outputStatus);
@@ -948,6 +987,10 @@ LRESULT CALLBACK PanelProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 case IDC_FOLDER_CHANGE: ChooseFolder(); break;
                 case IDC_OUTPUT_ON:
                     app.settings.outputEnabled = Button_GetCheck(Ctl(IDC_OUTPUT_ON)) == BST_CHECKED;
+                    SaveAndNotify();
+                    break;
+                case IDC_EXCLUSIVE:
+                    app.settings.outputExclusive = Button_GetCheck(Ctl(IDC_EXCLUSIVE)) == BST_CHECKED;
                     SaveAndNotify();
                     break;
                 case IDC_DEVICE:

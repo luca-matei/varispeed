@@ -27,6 +27,8 @@ jobs:
       - name: Driver test (loads the ASIO driver like a DAW and checks its clock at several speeds)
         # CI machines have no audio device, so the passthrough reports that; the clock still runs.
         run: build/windows/Release/vsasiohost.exe --dll build/windows/Release/VarispeedASIO.dll --silent --seconds 8 --speeds 1,0.5,2,0.75,1
+      - name: ASIO output test (plays through a pretend audio interface; checks pitch, outputs and latency)
+        run: build/windows/Release/vsasiohost.exe --dll build/windows/Release/VarispeedASIO.dll --fake-interface build/windows/Release/FakeAsioInterface.dll --seconds 8 --speeds 1,0.5,2,0.75,1
       - name: Installer
         shell: pwsh
         run: |

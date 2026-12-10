@@ -116,11 +116,12 @@ ASIOError VarispeedDriver::getChannels(long *numInputChannels, long *numOutputCh
 ASIOError VarispeedDriver::getLatencies(long *inputLatency, long *outputLatency) {
     long n = bufferFrames_ ? bufferFrames_ : kPreferredBuffer;
     if (inputLatency) *inputLatency = n;
-    // One buffer of ASIO double buffering (none if the host uses outputReady), then the
-    // passthrough and the output device. Only used by hosts for delay compensation displays.
-    double passthrough = bridge_.stats().latencyMs / 1000.0 + output_.latencySeconds();
-    if (passthrough <= 0) passthrough = 0.03;
-    if (outputLatency) *outputLatency = (outputReadySeen_ ? 0 : n) + long(passthrough * sampleRate_);
+    // One buffer (a DAW buffer joins the Varispeed timeline when the next one is asked for),
+    // then the passthrough and the output device. Hosts use this for displays and to line up
+    // recordings.
+    double passthrough = bridge_.stats().latencyMs / 1000.0 + outputLatency_.load();
+    if (passthrough <= 0) passthrough = 0.01;
+    if (outputLatency) *outputLatency = n + long(passthrough * sampleRate_);
     return ASE_OK;
 }
 
@@ -204,7 +205,6 @@ ASIOError VarispeedDriver::createBuffers(ASIOBufferInfo *infos, long numChannels
     timeInfoMode_ = callbacks->asioMessage && callbacks->bufferSwitchTimeInfo
                     && callbacks->asioMessage(kAsioSelectorSupported, kAsioSupportsTimeInfo, nullptr, nullptr) == 1
                     && callbacks->asioMessage(kAsioSupportsTimeInfo, 0, nullptr, nullptr) == 1;
-    outputReadySeen_ = false;
     return ASE_OK;
 }
 
@@ -224,9 +224,11 @@ ASIOError VarispeedDriver::start() {
     bridge_.configure(sampleRate_, uint32_t(bufferFrames_));
     startClock();                      // first: the control thread stops the output while the clock is off
     {
+        // The control thread opens the output device: some ASIO drivers take a second, and the
+        // DAW shouldn't wait for that.
         std::lock_guard<std::mutex> lock(outputMutex_);
         settings_ = LoadSettings();
-        if (settings_.outputEnabled) startOutputLocked();
+        lastOutputAttempt_ = -1e9;
     }
     shared_.get()->driverPid.store(int32_t(GetCurrentProcessId()));
     shared_.wake();
@@ -253,7 +255,6 @@ ASIOError VarispeedDriver::getSamplePosition(ASIOSamples *sPos, ASIOTimeStamp *t
 
 ASIOError VarispeedDriver::outputReady() {
     // The host finished the current buffer: hand it to the Bridge now instead of at the next tick.
-    outputReadySeen_ = true;
     publishPending(true);
     return ASE_OK;
 }
@@ -375,17 +376,28 @@ void VarispeedDriver::startOutputLocked() {
     lastOutputAttempt_ = Now();
     bridge_.resetCounters();
     bridge_.requestReset();
-    if (output_.start(settings_.outputDeviceId, settings_.outputLeftChannel, &bridge_, &ramp_)) outputProblem_.clear();
-    else outputProblem_ = output_.error();
+    OutputRequest request;
+    request.deviceId = settings_.outputDeviceId;
+    request.leftChannel = settings_.outputLeftChannel;
+    request.exclusive = settings_.outputExclusive;
+    request.preferredRate = sampleRate_;
+    output_ = MakeOutput(request.deviceId);
+    if (output_->start(request, &bridge_, &ramp_)) {
+        outputProblem_.clear();
+        // ASIO drivers can only be asked for their channels while open: keep them for the app.
+        if (IsAsioId(request.deviceId)) SaveChannelNames(request.deviceId, output_->channelNames());
+    } else {
+        outputProblem_ = output_->error();
+    }
 }
 
 void VarispeedDriver::stopOutputLocked() {
     if (recorder_.active()) stopRecording();
-    output_.stop();
+    if (output_) output_->stop();
 }
 
 void VarispeedDriver::startRecording() {
-    if (!output_.running()) return;
+    if (!outputRunning()) return;
     std::filesystem::path folder = RecordingsFolder(settings_);
     std::error_code ec;
     if (folder.empty() || (!std::filesystem::create_directories(folder, ec) && !std::filesystem::is_directory(folder, ec))) {
@@ -394,7 +406,7 @@ void VarispeedDriver::startRecording() {
         return;
     }
     recordingPath_ = folder / TakeFileName();
-    if (recorder_.start(recordingPath_, output_.sampleRate())) {
+    if (recorder_.start(recordingPath_, output_->sampleRate())) {
         recordingProblem_.clear();
     } else {
         recordingProblem_ = L"Can't write to the recording folder. Choose another one.";
@@ -433,15 +445,26 @@ void VarispeedDriver::publishStatus() {
     s.bufferFrames = int32_t(bufferFrames_);
     s.sampleRate = sampleRate_;
     s.currentSpeed = ramp_.speedAt(Now());
-    s.outputRunning = output_.running() ? 1 : 0;
     s.recording = r.recording ? 1 : 0;
     s.saving = saving_ ? 1 : 0;
-    s.outputSampleRate = output_.sampleRate();
-    s.latencyMs = b.latencyMs + (bufferFrames_ ? bufferFrames_ * 1000.0 / sampleRate_ : 0);
+    if (output_) {
+        bool running = output_->running();
+        s.outputRunning = running ? 1 : 0;
+        s.outputSampleRate = output_->sampleRate();
+        s.outputKind = running ? output_->kind() : kOutputNone;
+        s.outputBufferFrames = int32_t(output_->bufferFrames());
+        s.outputChannels = int32_t(output_->channelNames().size());
+        CopyTo(s.outputName, output_->deviceName());
+        // From the DAW being asked for a buffer to hearing it: that buffer (at the current
+        // speed), D, and the output device's own latency.
+        outputLatency_ = running ? output_->latencySeconds() : 0.0;
+        if (running && bufferFrames_)
+            s.latencyMs = bufferFrames_ * 1000.0 / (sampleRate_ * std::max(s.currentSpeed, kMinSpeed)) + b.latencyMs
+                          + output_->latencySeconds() * 1000.0;
+    }
     s.dropouts = b.underruns + b.resyncs;
     s.recordSeconds = r.seconds;
     s.takeSeq = takeSeq_;
-    CopyTo(s.outputName, output_.deviceName());
     CopyTo(s.problem, outputProblem_);
     CopyTo(s.recordingProblem, recordingProblem_);
     CopyTo(s.lastTake, lastTake_);
@@ -472,24 +495,25 @@ void VarispeedDriver::controlLoop() {
                 Settings old = settings_;
                 settings_ = LoadSettings();
                 if (old.outputDeviceId != settings_.outputDeviceId || old.outputLeftChannel != settings_.outputLeftChannel
-                    || old.outputEnabled != settings_.outputEnabled) {
-                    if (output_.running()) stopOutputLocked();
+                    || old.outputEnabled != settings_.outputEnabled || old.outputExclusive != settings_.outputExclusive) {
+                    if (outputRunning()) stopOutputLocked();
                     lastOutputAttempt_ = -1e9;                  // try the new device at once
                     outputProblem_.clear();
                 }
             }
             if (!clockRunning_ || !settings_.outputEnabled) {
-                if (output_.running()) stopOutputLocked();
+                if (outputRunning()) stopOutputLocked();
                 if (!settings_.outputEnabled) outputProblem_.clear();
-            } else if (!output_.running() && now - lastOutputAttempt_ > kOutputRetrySeconds) {
-                // Not started yet, failed, or the device went away: (re)try every couple of seconds.
-                if (output_.failed() && outputProblem_.empty()) outputProblem_ = output_.error();
+            } else if (!outputRunning() && (now - lastOutputAttempt_ > kOutputRetrySeconds || (output_ && output_->wantsRestart()))) {
+                // Not started yet, failed, or the device went away: (re)try every couple of seconds
+                // (at once if its driver reset itself).
+                if (output_ && output_->failed() && outputProblem_.empty()) outputProblem_ = output_->error();
                 startOutputLocked();
             }
 
             bool want = sh->recordWant.load() != 0;
             if (want && !recorder_.active() && !saving_) {
-                if (output_.running()) startRecording();
+                if (outputRunning()) startRecording();
                 else sh->recordWant.store(0);
             } else if (!want && recorder_.active()) {
                 stopRecording();

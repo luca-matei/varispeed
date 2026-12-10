@@ -1,5 +1,6 @@
 // Varispeed for Windows: output device list and clock. See VSDevices.h.
 #include "VSDevices.h"
+#include "VSShared.h"
 
 #include <audioclient.h>
 #include <mmdeviceapi.h>
@@ -65,6 +66,38 @@ std::vector<OutputDeviceInfo> ListOutputDevices(std::wstring *defaultId) {
     }
     SafeRelease(enumerator);
     return result;
+}
+
+std::vector<OutputDeviceInfo> ListAsioDrivers() {
+    std::vector<OutputDeviceInfo> result;
+    HKEY asio;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\ASIO", 0, KEY_READ, &asio) != ERROR_SUCCESS) return result;
+    for (DWORD i = 0;; i++) {
+        wchar_t keyName[256];
+        DWORD len = 256;
+        if (RegEnumKeyExW(asio, i, keyName, &len, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) break;
+        HKEY driver;
+        if (RegOpenKeyExW(asio, keyName, 0, KEY_READ, &driver) != ERROR_SUCCESS) continue;
+        std::wstring clsid = RegReadString(driver, L"CLSID");
+        std::wstring description = RegReadString(driver, L"Description");
+        RegCloseKey(driver);
+        CLSID parsed;
+        if (clsid.empty() || FAILED(CLSIDFromString(clsid.c_str(), &parsed))) continue;
+        if (_wcsicmp(clsid.c_str(), L"{B80A791C-79F6-4932-8348-14F33BDDE786}") == 0) continue;   // Varispeed itself
+        OutputDeviceInfo info;
+        info.id = kAsioPrefix + clsid;
+        info.name = description.empty() ? keyName : description;
+        info.asio = true;
+        std::vector<std::wstring> names = LoadChannelNames(info.id);
+        info.channels = names.empty() ? 2 : int(names.size());
+        result.push_back(info);
+    }
+    RegCloseKey(asio);
+    return result;
+}
+
+bool AsioClsid(const std::wstring &id, CLSID *clsid) {
+    return IsAsioId(id) && SUCCEEDED(CLSIDFromString(id.c_str() + 5, clsid));
 }
 
 double Now() {

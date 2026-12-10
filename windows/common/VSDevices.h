@@ -14,14 +14,21 @@ struct IMMDevice;
 namespace vs {
 
 struct OutputDeviceInfo {
-    std::wstring id;        // WASAPI endpoint ID
-    std::wstring name;      // e.g. "Speakers (Focusrite USB Audio)"
-    int channels = 2;
+    std::wstring id;        // WASAPI endpoint ID, or asio:{CLSID}
+    std::wstring name;      // e.g. "Speakers (Focusrite USB Audio)", or "Focusrite USB ASIO"
+    int channels = 2;       // ASIO: as the driver last reported them, or 2 if never opened
+    bool asio = false;
 };
 
 // The active output devices, and Windows' current default output (read only, never changed).
 // The calling thread must have initialized COM.
 std::vector<OutputDeviceInfo> ListOutputDevices(std::wstring *defaultId);
+
+// The installed (64-bit) ASIO drivers, Varispeed's own excepted.
+std::vector<OutputDeviceInfo> ListAsioDrivers();
+
+// An ASIO driver's CLSID from an output ID ("asio:{...}"); false if it isn't one.
+bool AsioClsid(const std::wstring &id, CLSID *clsid);
 
 std::wstring DeviceFriendlyName(IMMDevice *device);
 

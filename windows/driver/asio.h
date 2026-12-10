@@ -1,8 +1,8 @@
 // The ASIO driver interface, as hosts (DAWs) call it.
 //
 // Written for Varispeed from the publicly documented ASIO 2 interface, so the project builds
-// without Steinberg's SDK. Only what a driver needs is declared here. The layout and order of
-// everything below is fixed by the interface: do not reorder.
+// without Steinberg's SDK. Only what a driver (and a host of other drivers) needs is declared
+// here. The layout and order of everything below is fixed by the interface: do not reorder.
 //
 // ASIO is a trademark and software of Steinberg Media Technologies GmbH.
 #pragma once
@@ -33,7 +33,11 @@ enum {
     ASE_NoMemory,
 };
 
-enum { ASIOSTInt16LSB = 16, ASIOSTInt24LSB = 17, ASIOSTInt32LSB = 18, ASIOSTFloat32LSB = 19, ASIOSTFloat64LSB = 20 };
+enum {
+    ASIOSTInt16LSB = 16, ASIOSTInt24LSB = 17, ASIOSTInt32LSB = 18, ASIOSTFloat32LSB = 19, ASIOSTFloat64LSB = 20,
+    // 32-bit containers holding 16/18/20/24-bit samples in their low bits
+    ASIOSTInt32LSB16 = 24, ASIOSTInt32LSB18 = 25, ASIOSTInt32LSB20 = 26, ASIOSTInt32LSB24 = 27,
+};
 
 struct ASIOClockSource {
     long index;
