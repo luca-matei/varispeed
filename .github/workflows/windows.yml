@@ -61,7 +61,7 @@ jobs:
             --notes "Run **VarispeedSetup.exe** to install or update (close your DAW first). Then pick the **Varispeed** ASIO driver in your DAW. See [windows/README.md](https://github.com/${{ github.repository }}/blob/main/windows/README.md)."
 
   mingw:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04            # ubuntu-latest (26.04) has no g++-mingw-w64-x86-64 package
     steps:
       - uses: actions/checkout@v4
       - name: Install MinGW-w64
