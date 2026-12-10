@@ -3,12 +3,12 @@ name: Windows
 on:
   push:
     branches: ["**"]
-    tags: ["windows-v*"]          # pushing a windows-vX.Y.Z tag publishes a release with the installer
+    # A windows-vX.Y.Z tag (pushed, or created by publishing a release on GitHub) builds the
+    # installer and attaches it to that release, creating the release if needed.
+    tags: ["windows-v*"]
     paths: ["windows/**", "third_party/**", ".github/workflows/windows.yml"]
   pull_request:
     paths: ["windows/**", "third_party/**", ".github/workflows/windows.yml"]
-  release:
-    types: [published]            # or create a release named windows-vX.Y.Z on GitHub: the installer is attached
   workflow_dispatch:
 
 jobs:
@@ -61,7 +61,7 @@ jobs:
             --notes "Run **VarispeedSetup.exe** to install or update (close your DAW first). Then pick the **Varispeed** ASIO driver in your DAW. See [windows/README.md](https://github.com/${{ github.repository }}/blob/main/windows/README.md)."
 
   mingw:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04            # ubuntu-latest (26.04) has no g++-mingw-w64-x86-64 package
     steps:
       - uses: actions/checkout@v4
       - name: Install MinGW-w64
