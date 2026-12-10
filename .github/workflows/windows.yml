@@ -3,12 +3,12 @@ name: Windows
 on:
   push:
     branches: ["**"]
-    tags: ["windows-v*"]          # pushing a windows-vX.Y.Z tag publishes a release with the installer
+    # A windows-vX.Y.Z tag (pushed, or created by publishing a release on GitHub) builds the
+    # installer and attaches it to that release, creating the release if needed.
+    tags: ["windows-v*"]
     paths: ["windows/**", "third_party/**", ".github/workflows/windows.yml"]
   pull_request:
     paths: ["windows/**", "third_party/**", ".github/workflows/windows.yml"]
-  release:
-    types: [published]            # or create a release named windows-vX.Y.Z on GitHub: the installer is attached
   workflow_dispatch:
 
 jobs:
